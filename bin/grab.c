@@ -11,7 +11,9 @@
  *
  * It reads in strips of 64 rows: X (glamor) reads the screen back through a GPU
  * buffer the size of the request, and mesa keeps that buffer cached, so one
- * full-screen request left ~20 MiB in the X server until it exited.
+ * full-screen request left ~20 MiB in the X server until it exited. The strips
+ * are read with the server grabbed, so a playing video gives one frame, not a
+ * different frame in each strip.
  *
  * Build: cc -O2 -o grab grab.c -lX11 -lz
  */
@@ -21,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <zlib.h>
 
 static void put32(unsigned char *p, uint32_t v)
@@ -102,13 +105,30 @@ int main(int argc, char **argv)
 	size_t raw_len = (size_t)h * (1 + 3 * (size_t)w);
 	unsigned char *raw = malloc(raw_len), *p = raw;
 	enum { STRIP = 64 }; /* rows per XGetImage, see the top comment */
-	for (unsigned y0 = 0; y0 < h; y0 += STRIP) {
-		unsigned n = h - y0 < STRIP ? h - y0 : STRIP;
-		XImage *im = XGetImage(d, root, x, y + (int)y0, w, n, AllPlanes, ZPixmap);
-		if (!im) {
+	unsigned nstrips = (h + STRIP - 1) / STRIP;
+	XImage **ims = calloc(nstrips, sizeof *ims);
+	/* All strips from one moment: other clients wait while X is grabbed, and
+	 * the short sleep lets swaps they already queued (one per vblank, down to
+	 * 30 Hz with VRR) land before the first strip. Only the reads happen under
+	 * the grab; the conversion runs after it. */
+	XGrabServer(d);
+	XSync(d, False);
+	nanosleep(&(struct timespec){.tv_nsec = 50 * 1000 * 1000}, NULL);
+	for (unsigned i = 0; i < nstrips; i++) {
+		unsigned y0 = i * STRIP, n = h - y0 < STRIP ? h - y0 : STRIP;
+		ims[i] = XGetImage(d, root, x, y + (int)y0, w, n, AllPlanes, ZPixmap);
+		if (!ims[i]) {
+			XUngrabServer(d);
+			XCloseDisplay(d);
 			fprintf(stderr, "grab: XGetImage failed\n");
 			return 1;
 		}
+	}
+	XUngrabServer(d);
+	XSync(d, False);
+	for (unsigned i = 0; i < nstrips; i++) {
+		XImage *im = ims[i];
+		unsigned n = im->height;
 		int rs = shift_of(im->red_mask), gs = shift_of(im->green_mask), bs = shift_of(im->blue_mask);
 		int rb = bits_of(im->red_mask), gb = bits_of(im->green_mask), bb = bits_of(im->blue_mask);
 		for (unsigned yy = 0; yy < n; yy++) {
@@ -124,6 +144,7 @@ int main(int argc, char **argv)
 		}
 		XDestroyImage(im);
 	}
+	free(ims);
 	XCloseDisplay(d);
 	uLongf zlen = compressBound(raw_len);
 	unsigned char *z = malloc(zlen);
