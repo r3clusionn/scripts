@@ -1,0 +1,2 @@
+# REV Control Hub (Rockchip vendor 2207) over USB: adb without root.
+SUBSYSTEM=="usb", ATTR{idVendor}=="2207", MODE="0660", GROUP="users"
